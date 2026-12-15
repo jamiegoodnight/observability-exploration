@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+.logfire/
+.venv/
+__pycache__/
+attempts.jsonl

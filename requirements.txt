@@ -1,0 +1,5 @@
+pydantic-ai-slim[openai,anthropic]
+logfire
+python-dotenv
+langfuse
+ddtrace

@@ -1,0 +1,50 @@
+# Logfire battle arena
+
+A small harness for trying out Pydantic Logfire. The "arena" part is only there to give it something to trace.
+
+## Setup (already done)
+`.venv` is created and the packages in `requirements.txt` are installed.
+
+## 1. Connect Logfire (free)
+1. In Logfire, create the project `ai-model-battle`. Then go to Settings → Write tokens → New token.
+2. Copy `.env.example` to `.env` and paste the token into `LOGFIRE_TOKEN`.
+
+## 2. Free runs ($0)
+```powershell
+.\.venv\Scripts\python arena_logfire.py                   # smoke trace, no AI
+.\.venv\Scripts\python arena_logfire.py --provider test   # all 4 cases, fake model
+```
+In Logfire Live you should see `arena.extract → agent run → chat test` along with `arena.result` events.
+
+## 3. Paid runs (optional, needs API keys with credit)
+```powershell
+.\.venv\Scripts\python arena_logfire.py --provider openai --case clean
+.\.venv\Scripts\python arena_logfire.py --provider anthropic --case clean
+```
+Paid attempts are capped at 10 in total. `attempts.jsonl` counts them. Don't delete it.
+
+## SQL (Logfire → Explore)
+```sql
+SELECT attributes->>'model' AS model, COUNT(*) AS attempts,
+       AVG((attributes->>'latency_ms')::float) AS avg_ms,
+       SUM((attributes->>'input_tokens')::int) AS in_tok,
+       SUM((attributes->>'output_tokens')::int) AS out_tok
+FROM records WHERE attributes->>'benchmark_record' = 'true'
+GROUP BY 1
+```
+
+## Langfuse version (`arena_langfuse.py`)
+Same cases, same fake models and same error scenarios as `arena_logfire.py`. Each script is standalone (cases, schema and scenarios are copied into each).
+1. Sign up at cloud.langfuse.com (free Hobby plan) and create a project. Then go to Settings → API Keys.
+2. Fill in `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` in `.env`.
+```powershell
+.\.venv\Scripts\python arena_langfuse.py --provider test
+.\.venv\Scripts\python arena_langfuse.py --errors
+```
+
+## Datadog version (`arena_datadog.py`)
+Needs `DD_API_KEY` and `DD_SITE` in `.env`. View it under LLM Observability → Traces, filtered to ml_app `ai-model-battle`. ⚠️ This is a paid product after the trial ends.
+```powershell
+.\.venv\Scripts\python arena_datadog.py --provider test
+.\.venv\Scripts\python arena_datadog.py --errors
+```
