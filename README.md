@@ -48,3 +48,11 @@ Needs `DD_API_KEY` and `DD_SITE` in `.env`. View it under LLM Observability → 
 .\.venv\Scripts\python arena_datadog.py --provider test
 .\.venv\Scripts\python arena_datadog.py --errors
 ```
+
+## Langfuse native version (`arena_langfuse_native.py`)
+Uses Langfuse's own prompt management, dataset and experiments, with no Pydantic or Pydantic AI code in the script. Validation and the fake model are written by hand, because Langfuse doesn't provide them.
+```powershell
+.\.venv\Scripts\python arena_langfuse_native.py            # compare two prompt versions
+.\.venv\Scripts\python arena_langfuse_native.py --errors   # simulated failures
+```
+The fake model is scripted to miss two emails unless the prompt covers them, so the 50% vs 100% result shows how experiments work. It says nothing about real models.
