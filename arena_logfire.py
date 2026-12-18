@@ -12,7 +12,7 @@ load_dotenv()  # before the tracer import, so it sees the keys
 
 import logfire
 from pydantic import BaseModel, ConfigDict
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
@@ -117,29 +117,76 @@ def pick_model(provider, case, model=None):
 
 
 # --- Free error scenarios: a scripted fake model (FunctionModel), no API calls. ---
-def fake(args=None, exc=None):
+def fake(args=None, exc=None, then=None):
+    """Scripted model. With `then`, it answers `args` first and `then` on any retry."""
     def respond(messages, info):
         if exc:
             raise exc
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+        retrying = then is not None and any(isinstance(m, ModelResponse) for m in messages)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, then if retrying else args)])
     return FunctionModel(respond, model_name="fake")
 
 
 GOOD = CASES["clean"][1]
-SCENARIOS = {  # name: (fake model, total token limit)
-    "bad_type": (fake({**GOOD, "quantity": "a dozen"}), 2500),      # Pydantic rejects the type
-    "extra_field": (fake({**GOOD, "discount": 5}), 2500),           # extra="forbid" rejects it
-    "wrong_answer": (fake({**GOOD, "quantity": 21}), 2500),         # valid, but factually wrong
-    "rate_limited": (fake(exc=ModelHTTPError(429, "fake", {"error": "rate limit"})), 2500),
-    "network_down": (fake(exc=ConnectionError("connection reset by peer")), 2500),
-    "token_limit": (fake(GOOD), 10),                                 # usage limit exceeded
+SCENARIOS = {  # name: (fake model, total token limit, retries allowed)
+    "bad_type": (fake({**GOOD, "quantity": "a dozen"}), 2500, 0),      # Pydantic rejects the type
+    "extra_field": (fake({**GOOD, "discount": 5}), 2500, 0),           # extra="forbid" rejects it
+    "wrong_answer": (fake({**GOOD, "quantity": 21}), 2500, 0),         # valid, but factually wrong
+    "rate_limited": (fake(exc=ModelHTTPError(429, "fake", {"error": "rate limit"})), 2500, 0),
+    "network_down": (fake(exc=ConnectionError("connection reset by peer")), 2500, 0),
+    "token_limit": (fake(GOOD), 10, 0),                                 # usage limit exceeded
+    # Business rules: valid types, but the values break a rule.
+    "rule_zero_quantity": (fake({**GOOD, "quantity": 0}), 2500, 0),
+    "rule_negative_price": (fake({**GOOD, "unit_price": -180}), 2500, 0),
+    "rule_past_date": (fake({**GOOD, "delivery_date": "2020-01-15"}), 2500, 0),
+    "rule_too_large": (fake({**GOOD, "quantity": 1200}), 2500, 0),     # 1200 x $180 = $216,000
+    # Breaks a rule, gets the rule's message back, and fixes its answer on the retry.
+    "rule_retry_fixes": (fake({**GOOD, "delivery_date": "2020-01-15"}, then=GOOD), 2500, 1),
 }
 
 
-def run(provider, case, model=None, token_limit=2500):
+# --- Business rules: checked after Pydantic accepts the types. ---
+MAX_ORDER_VALUE = 50_000  # larger orders are more likely a misread number
+
+
+def rule_results(order: Order):
+    """(rule name, passed, message) for every rule."""
+    value = (order.quantity or 0) * (order.unit_price or 0)
+    return [
+        ("quantity_positive", order.quantity is None or order.quantity > 0,
+         f"quantity must be above 0, got {order.quantity}"),
+        ("price_positive", order.unit_price is None or order.unit_price > 0,
+         f"unit_price must be above 0, got {order.unit_price}"),
+        ("delivery_not_past", order.delivery_date is None or order.delivery_date >= date.today(),
+         f"delivery_date {order.delivery_date} is in the past"),
+        ("order_value_limit", value <= MAX_ORDER_VALUE,
+         f"order value ${value:,.0f} is over ${MAX_ORDER_VALUE:,}; recheck quantity and price"),
+    ]
+
+
+def check_rules(order: Order) -> Order:
+    """Runs as the agent's output validator. Each rule gets its own span."""
+    with logfire.span("rules.check") as rules_span:
+        failed = []
+        for name, passed, message in rule_results(order):
+            with logfire.span("rule {rule}", rule=name, passed=passed) as span:
+                if not passed:
+                    span.set_level("warn")
+                    span.set_attribute("message", message)
+                    failed.append(message)
+        rules_span.set_attribute("failed_rules", len(failed))
+        if failed:
+            rules_span.set_level("warn")
+            # ModelRetry sends these messages back to the model, if retries are allowed.
+            raise ModelRetry("Business rules failed: " + "; ".join(failed))
+    return order
+
+
+def run(provider, case, model=None, token_limit=2500, retries=0):
     model, model_id, source, expected = pick_model(provider, case, model)
-    agent = Agent(model, output_type=Order, instructions=PROMPT, retries=0,
+    agent = Agent(model, output_type=Order, instructions=PROMPT, retries=retries,
                   model_settings={"max_tokens": 512, "timeout": 60})
+    agent.output_validator(check_rules)
     usage = RunUsage()
     row = dict(event="result", benchmark_record=True, provider=provider,
                model=model_id, case_id=case, success=False, wrong_fields=None, error=None)
@@ -150,7 +197,7 @@ def run(provider, case, model=None, token_limit=2500):
             # Timing spans: gap between step.run_sync and its child "agent run" = event-loop overhead.
             with logfire.span("step.run_sync"):
                 result = agent.run_sync(source, usage=usage,
-                                        usage_limits=UsageLimits(request_limit=1, total_tokens_limit=token_limit))
+                                        usage_limits=UsageLimits(request_limit=1 + retries, total_tokens_limit=token_limit))
             with logfire.span("step.score"):
                 row["output"] = result.output.model_dump(mode="json")
                 row["wrong_fields"] = mismatches(result.output, expected)
@@ -179,8 +226,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     try:
         if args.errors:
-            for name, (model, limit) in SCENARIOS.items():
-                run("errors", name, model=model, token_limit=limit)
+            for name, (model, limit, retries) in SCENARIOS.items():
+                run("errors", name, model=model, token_limit=limit, retries=retries)
         elif args.provider and args.case:
             run(args.provider, args.case)
         elif args.provider == "test":
