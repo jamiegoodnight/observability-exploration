@@ -3,3 +3,4 @@ logfire
 python-dotenv
 langfuse
 ddtrace
+pydantic-evals

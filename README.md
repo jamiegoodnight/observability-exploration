@@ -63,3 +63,10 @@ The same prompt comparison built from Datadog LLM Observability's own span types
 .\.venv\Scripts\python arena_datadog_native.py            # compare two prompt versions
 .\.venv\Scripts\python arena_datadog_native.py --errors   # simulated failures
 ```
+
+## Pydantic Evals version (`arena_logfire_evals.py`)
+Pydantic's counterpart to Langfuse experiments. The four emails are eval cases, each prompt version is one experiment, and the improved prompt's report is printed against the basic one as a baseline. Both experiments are sent to Logfire.
+```powershell
+.\.venv\Scripts\python arena_logfire_evals.py
+```
+The fake model is scripted to miss two emails unless the prompt covers them, so the 50% → 100% result shows how evals work. It says nothing about real models.
