@@ -56,3 +56,10 @@ Uses Langfuse's own prompt management, dataset and experiments, with no Pydantic
 .\.venv\Scripts\python arena_langfuse_native.py --errors   # simulated failures
 ```
 The fake model is scripted to miss two emails unless the prompt covers them, so the 50% vs 100% result shows how experiments work. It says nothing about real models.
+
+## Datadog native version (`arena_datadog_native.py`)
+The same prompt comparison built from Datadog LLM Observability's own span types, with no Pydantic code. It needs only `DD_API_KEY`. Datadog's stored prompts, datasets and experiments also need an Application key, so the prompts and emails stay in the script. Each prompt version runs as its own session, and each LLM call is tagged with its prompt version. In Datadog, filter LLM Observability by ml_app `ai-model-battle-native`.
+```powershell
+.\.venv\Scripts\python arena_datadog_native.py            # compare two prompt versions
+.\.venv\Scripts\python arena_datadog_native.py --errors   # simulated failures
+```
