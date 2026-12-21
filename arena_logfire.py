@@ -2,7 +2,7 @@
 import argparse
 import json
 import os
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from time import perf_counter
 
@@ -140,6 +140,12 @@ SCENARIOS = {  # name: (fake model, total token limit, retries allowed)
     "rule_negative_price": (fake({**GOOD, "unit_price": -180}), 2500, 0),
     "rule_past_date": (fake({**GOOD, "delivery_date": "2020-01-15"}), 2500, 0),
     "rule_too_large": (fake({**GOOD, "quantity": 1200}), 2500, 0),     # 1200 x $180 = $216,000
+    "rule_no_customer": (fake({**GOOD, "customer": None}), 2500, 0),
+    "rule_blank_product": (fake({**GOOD, "product": "  "}), 2500, 0),
+    "rule_price_without_qty": (fake({**GOOD, "quantity": None}), 2500, 0),
+    "rule_weekend_delivery": (fake({**GOOD, "delivery_date": "2027-01-16"}), 2500, 0),  # a Saturday
+    "rule_too_far_ahead": (fake({**GOOD, "delivery_date": "2028-06-01"}), 2500, 0),
+    "rule_several_broken": (fake({**GOOD, "customer": None, "quantity": 0}), 2500, 0),
     # Breaks a rule, gets the rule's message back, and fixes its answer on the retry.
     "rule_retry_fixes": (fake({**GOOD, "delivery_date": "2020-01-15"}, then=GOOD), 2500, 1),
 }
@@ -147,12 +153,20 @@ SCENARIOS = {  # name: (fake model, total token limit, retries allowed)
 
 # --- Business rules: checked after Pydantic accepts the types. ---
 MAX_ORDER_VALUE = 50_000  # larger orders are more likely a misread number
+MAX_DAYS_AHEAD = 365      # later dates are more likely a misread year
 
 
 def rule_results(order: Order):
     """(rule name, passed, message) for every rule."""
     value = (order.quantity or 0) * (order.unit_price or 0)
+    when = order.delivery_date
     return [
+        ("customer_required", bool(order.customer and order.customer.strip()),
+         "customer is missing; every order needs a named contact"),
+        ("product_required", bool(order.product and order.product.strip()),
+         "product is missing or blank"),
+        ("price_needs_quantity", order.unit_price is None or order.quantity is not None,
+         "unit_price is set but quantity is missing"),
         ("quantity_positive", order.quantity is None or order.quantity > 0,
          f"quantity must be above 0, got {order.quantity}"),
         ("price_positive", order.unit_price is None or order.unit_price > 0,
@@ -161,6 +175,10 @@ def rule_results(order: Order):
          f"delivery_date {order.delivery_date} is in the past"),
         ("order_value_limit", value <= MAX_ORDER_VALUE,
          f"order value ${value:,.0f} is over ${MAX_ORDER_VALUE:,}; recheck quantity and price"),
+        ("delivery_on_weekday", when is None or when.weekday() < 5,
+         f"delivery_date {when} is a {when:%A}; we only deliver Monday to Friday" if when else ""),
+        ("delivery_within_year", when is None or when <= date.today() + timedelta(days=MAX_DAYS_AHEAD),
+         f"delivery_date {when} is more than {MAX_DAYS_AHEAD} days away; recheck the year"),
     ]
 
 
