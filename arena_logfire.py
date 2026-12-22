@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 load_dotenv()  # before the tracer import, so it sees the keys
 
 import logfire
+from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.exceptions import ModelHTTPError
@@ -209,7 +210,7 @@ def run(provider, case, model=None, token_limit=2500, retries=0):
     row = dict(event="result", benchmark_record=True, provider=provider,
                model=model_id, case_id=case, success=False, wrong_fields=None, error=None)
 
-    with logfire.span("arena.extract {provider} {case_id}", provider=provider, case_id=case):
+    with logfire.span("arena.extract {provider} {case_id}", provider=provider, case_id=case) as span:
         start = perf_counter()
         try:
             # Timing spans: gap between step.run_sync and its child "agent run" = event-loop overhead.
@@ -222,6 +223,10 @@ def run(provider, case, model=None, token_limit=2500, retries=0):
                 row["success"] = not row["wrong_fields"]
         except Exception as exc:
             row["error"] = f"{type(exc).__name__}: {exc}"[:300]
+            # We catch the exception here, so the span would otherwise count as a success.
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, row["error"]))
+            span.set_level("error")
             # Error-level log with the full traceback attached.
             logfire.exception("arena.error {error_type}", error_type=type(exc).__name__)
         finally:
