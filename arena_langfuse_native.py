@@ -2,6 +2,7 @@
 
     python arena_langfuse_native.py            # compare two prompt versions on a dataset
     python arena_langfuse_native.py --errors   # simulated failures
+    python arena_langfuse_native.py --chat     # customer conversations (sessions)
 
 Free only: the "model" is a script, so there are no AI calls. It is written to
 fall for the two tricky emails unless the prompt covers them. That makes the
@@ -17,7 +18,7 @@ from dotenv import load_dotenv
 
 load_dotenv()  # before the client is created, so it sees the keys
 
-from langfuse import Evaluation, get_client
+from langfuse import Evaluation, get_client, propagate_attributes
 from langfuse.api import NotFoundError
 
 langfuse = get_client()
@@ -89,16 +90,17 @@ def scripted_model(instructions, source):
     return json.dumps(answer)
 
 
-def extract(source, prompt, model=scripted_model, token_limit=2500):
+def extract(source, prompt, model=scripted_model, token_limit=2500, history=()):
+    """history is the earlier messages in a conversation, which the model sees again."""
+    messages = [dict(role="system", content=prompt.prompt), *history, dict(role="user", content=source)]
     with langfuse.start_as_current_observation(name="agent run", as_type="agent", input=source) as agent:
         # prompt= links this call to the exact prompt version in Langfuse.
         with langfuse.start_as_current_observation(
                 name="chat fake", as_type="generation", model="fake", prompt=prompt,
-                input=[dict(role="system", content=prompt.prompt),
-                       dict(role="user", content=source)]) as generation:
+                input=messages) as generation:
             reply = model(prompt.prompt, source)
             # Word counts stand in for tokens. A real API would report these.
-            usage = dict(input=len((prompt.prompt + " " + source).split()), output=len(reply.split()))
+            usage = dict(input=sum(len(m["content"].split()) for m in messages), output=len(reply.split()))
             generation.update(output=reply, usage_details=usage)
         total = sum(usage.values())
         if total > token_limit:
@@ -199,11 +201,59 @@ def run_errors():
             print(f"{name:13} {level:8} {message}")
 
 
+# --- Conversations: one trace per message, grouped into a Langfuse session. ---
+FIRST = dict(customer="Maya Chen", company="Acme", product="monitors",
+             quantity=12, unit_price=180, delivery_date=None)
+CHANGED = {**FIRST, "quantity": 15}
+DATED = {**CHANGED, "delivery_date": "2027-01-15"}
+CHAT = [  # (customer message, the order as it should stand after it)
+    ("Maya Chen at Acme here. Please send 12 monitors at $180 each.", FIRST),
+    ("Actually, make that 15.", CHANGED),
+    ("Please deliver by 2027-01-15.", DATED),
+]
+CONVERSATIONS = {  # name: the fake model's order after each message
+    "remembers": [FIRST, CHANGED, DATED],
+    "forgets": [FIRST, CHANGED, {**DATED, "quantity": 12}],  # loses the change to 15
+}
+
+
+def run_chats():
+    prompt = get_prompt("improved")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for name, orders in CONVERSATIONS.items():
+        session_id = f"chat-{name}-{stamp}"
+        history, all_correct = [], True
+        print(f"\n{session_id}")
+        # Everything started in this block gets the session, user and tags.
+        with propagate_attributes(session_id=session_id, user_id="customer-maya", tags=["chat", name]):
+            for turn, ((message, expected), order) in enumerate(zip(CHAT, orders), 1):
+                reply = json.dumps(order)
+                with langfuse.start_as_current_observation(name=f"chat turn {turn}", input=message) as span:
+                    output = extract(message, prompt, lambda *_: reply, history=history)
+                    wrong = wrong_fields(output, expected)
+                    comment = f"wrong: {', '.join(wrong)}" if wrong else "all fields match"
+                    span.update(output=output, level="WARNING" if wrong else "DEFAULT",
+                                status_message=comment if wrong else None)
+                    span.score_trace(name="correct", value=0 if wrong else 1, comment=comment)
+                all_correct = all_correct and not wrong
+                history += [dict(role="user", content=message), dict(role="assistant", content=reply)]
+                print(f"  turn {turn}: {comment}")
+        # A score on the whole conversation, not on any single message.
+        langfuse.create_score(name="conversation_correct", value=1 if all_correct else 0,
+                              session_id=session_id, data_type="BOOLEAN")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--errors", action="store_true", help="run simulated failures")
+    p.add_argument("--chat", action="store_true", help="run customer conversations")
     args = p.parse_args()
     try:
-        run_errors() if args.errors else run_experiments()
+        if args.errors:
+            run_errors()
+        elif args.chat:
+            run_chats()
+        else:
+            run_experiments()
     finally:
         langfuse.shutdown()  # send everything before exit
