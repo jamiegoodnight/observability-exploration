@@ -61,6 +61,8 @@ Uses Langfuse's own prompt management, dataset and experiments, with no Pydantic
 
 `--grade` reads the last 30 days of runs back from Langfuse and adds a `ready_to_ship` score to each one: does the order have a quantity, price and delivery date? No model is called. Runs that failed have no order to grade, and runs that already have the score are skipped.
 
+Every order is checked against the same nine business rules as `arena_logfire.py`. In the trace, `rules.check` holds one step per rule, using Langfuse's guardrail type, and broken rules are marked as warnings. `--errors` runs the same 17 scenarios as the Logfire script, so you can open the same failure in both tools. The rule steps make each run larger, which uses more of the Langfuse plan's monthly units.
+
 In the prompt comparison, the fake model is scripted to miss two emails unless the prompt covers them, so the 50% vs 100% result shows how experiments work. It says nothing about real models.
 
 ## Datadog native version (`arena_datadog_native.py`)

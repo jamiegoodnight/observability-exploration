@@ -81,9 +81,60 @@ def validate(reply):
     return order
 
 
+# --- Business rules: the same nine as arena_logfire.py, checked after the types. ---
+MAX_ORDER_VALUE = 50_000  # larger orders are more likely a misread number
+MAX_DAYS_AHEAD = 365      # later dates are more likely a misread year
+
+
+def rule_results(order):
+    """(rule name, passed, message) for every rule."""
+    customer, product = order["customer"], order["product"]
+    quantity, price = order["quantity"], order["unit_price"]
+    when = date.fromisoformat(order["delivery_date"]) if order["delivery_date"] else None
+    value = (quantity or 0) * (price or 0)
+    return [
+        ("customer_required", bool(customer and customer.strip()),
+         "customer is missing; every order needs a named contact"),
+        ("product_required", bool(product and product.strip()),
+         "product is missing or blank"),
+        ("price_needs_quantity", price is None or quantity is not None,
+         "unit_price is set but quantity is missing"),
+        ("quantity_positive", quantity is None or quantity > 0,
+         f"quantity must be above 0, got {quantity}"),
+        ("price_positive", price is None or price > 0,
+         f"unit_price must be above 0, got {price}"),
+        ("delivery_not_past", when is None or when >= date.today(),
+         f"delivery_date {when} is in the past"),
+        ("order_value_limit", value <= MAX_ORDER_VALUE,
+         f"order value ${value:,.0f} is over ${MAX_ORDER_VALUE:,}; recheck quantity and price"),
+        ("delivery_on_weekday", when is None or when.weekday() < 5,
+         f"delivery_date {when} is a {when:%A}; we only deliver Monday to Friday" if when else ""),
+        ("delivery_within_year", when is None or when <= date.today() + timedelta(days=MAX_DAYS_AHEAD),
+         f"delivery_date {when} is more than {MAX_DAYS_AHEAD} days away; recheck the year"),
+    ]
+
+
+def check_rules(order):
+    """Each rule is its own step, using Langfuse's "guardrail" type."""
+    with langfuse.start_as_current_observation(name="rules.check", as_type="guardrail", input=order) as check:
+        failed = []
+        for name, passed, message in rule_results(order):
+            with langfuse.start_as_current_observation(name=f"rule {name}", as_type="guardrail") as rule:
+                rule.update(output=dict(passed=passed))
+                if not passed:
+                    rule.update(level="WARNING", status_message=message)
+                    failed.append(message)
+        check.update(output=dict(failed_rules=len(failed)))
+        if failed:
+            check.update(level="WARNING", status_message="; ".join(failed))
+    if failed:
+        raise ValueError("Business rules failed: " + "; ".join(failed))
+
+
 # --- What Pydantic AI did for us: fake models and the agent run. ---
-def scripted_model(instructions, source):
+def scripted_model(messages):
     """Right answers, except it needs the improved prompt for the tricky emails."""
+    instructions, source = messages[0]["content"], messages[-1]["content"]
     case = next(name for name, (text, _) in CASES.items() if text == source)
     answer = dict(CASES[case][1])
     if "explicit revisions" not in instructions:
@@ -92,24 +143,35 @@ def scripted_model(instructions, source):
     return json.dumps(answer)
 
 
-def extract(source, prompt, model=scripted_model, token_limit=2500, history=()):
+def extract(source, prompt, model=scripted_model, token_limit=2500, history=(), retries=0):
     """history is the earlier messages in a conversation, which the model sees again."""
     messages = [dict(role="system", content=prompt.prompt), *history, dict(role="user", content=source)]
+    total = 0
     with langfuse.start_as_current_observation(name="agent run", as_type="agent", input=source) as agent:
-        # prompt= links this call to the exact prompt version in Langfuse.
-        with langfuse.start_as_current_observation(
-                name="chat fake", as_type="generation", model="fake", prompt=prompt,
-                input=messages) as generation:
-            reply = model(prompt.prompt, source)
-            # Word counts stand in for tokens. A real API would report these.
-            usage = dict(input=sum(len(m["content"].split()) for m in messages), output=len(reply.split()))
-            generation.update(output=reply, usage_details=usage)
-        total = sum(usage.values())
-        if total > token_limit:
-            raise RuntimeError(f"token limit of {token_limit} exceeded ({total} used)")
-        order = validate(reply)
-        agent.update(output=order)
-        return order
+        for attempt in range(retries + 1):
+            # prompt= links this call to the exact prompt version in Langfuse.
+            with langfuse.start_as_current_observation(
+                    name="chat fake", as_type="generation", model="fake", prompt=prompt,
+                    input=messages) as generation:
+                reply = model(messages)
+                # Word counts stand in for tokens. A real API would report these.
+                usage = dict(input=sum(len(m["content"].split()) for m in messages), output=len(reply.split()))
+                generation.update(output=reply, usage_details=usage)
+            total += sum(usage.values())
+            if total > token_limit:
+                raise RuntimeError(f"token limit of {token_limit} exceeded ({total} used)")
+            try:
+                order = validate(reply)
+                check_rules(order)
+            except ValueError as exc:
+                if attempt == retries:
+                    raise
+                # Show the model its own answer and what was wrong with it, then ask again.
+                messages = [*messages, dict(role="assistant", content=reply),
+                            dict(role="user", content=f"{exc}. Fix the errors and try again.")]
+            else:
+                agent.update(output=order)
+                return order
 
 
 def wrong_fields(got, want):
@@ -167,8 +229,14 @@ def run_experiments():
 
 
 # --- Simulated failures, matching the other three scripts. ---
-def reply_with(**changes):
-    return lambda *_: json.dumps({**CASES["clean"][1], **changes})
+def reply_with(then=None, **changes):
+    """Answer with these changes. With `then`, answer that instead on any retry."""
+    good = CASES["clean"][1]
+
+    def model(messages):
+        retrying = then is not None and any(m["role"] == "assistant" for m in messages)
+        return json.dumps({**good, **(then if retrying else changes)})
+    return model
 
 
 def fail_with(exc):
@@ -177,30 +245,43 @@ def fail_with(exc):
     return model
 
 
-SCENARIOS = {  # name: (fake model, total token limit)
-    "bad_type": (reply_with(quantity="a dozen"), 2500),
-    "extra_field": (reply_with(discount=5), 2500),
-    "wrong_answer": (reply_with(quantity=21), 2500),  # valid, but factually wrong
-    "rate_limited": (fail_with(RuntimeError("HTTP 429: rate limit")), 2500),
-    "network_down": (fail_with(ConnectionError("connection reset by peer")), 2500),
-    "token_limit": (reply_with(), 10),
+SCENARIOS = {  # name: (fake model, total token limit, retries allowed)
+    "bad_type": (reply_with(quantity="a dozen"), 2500, 0),
+    "extra_field": (reply_with(discount=5), 2500, 0),
+    "wrong_answer": (reply_with(quantity=21), 2500, 0),  # valid, but factually wrong
+    "rate_limited": (fail_with(RuntimeError("HTTP 429: rate limit")), 2500, 0),
+    "network_down": (fail_with(ConnectionError("connection reset by peer")), 2500, 0),
+    "token_limit": (reply_with(), 10, 0),
+    # Business rules: valid types, but the values break a rule.
+    "rule_zero_quantity": (reply_with(quantity=0), 2500, 0),
+    "rule_negative_price": (reply_with(unit_price=-180), 2500, 0),
+    "rule_past_date": (reply_with(delivery_date="2020-01-15"), 2500, 0),
+    "rule_too_large": (reply_with(quantity=1200), 2500, 0),  # 1200 x $180 = $216,000
+    "rule_no_customer": (reply_with(customer=None), 2500, 0),
+    "rule_blank_product": (reply_with(product="  "), 2500, 0),
+    "rule_price_without_qty": (reply_with(quantity=None), 2500, 0),
+    "rule_weekend_delivery": (reply_with(delivery_date="2027-01-16"), 2500, 0),  # a Saturday
+    "rule_too_far_ahead": (reply_with(delivery_date="2028-06-01"), 2500, 0),
+    "rule_several_broken": (reply_with(customer=None, quantity=0), 2500, 0),
+    # Breaks a rule, gets the rule's message back, and fixes its answer on the retry.
+    "rule_retry_fixes": (reply_with(delivery_date="2020-01-15", then={}), 2500, 1),
 }
 
 
 def run_errors():
     prompt = get_prompt("improved")
     source, expected = CASES["clean"]
-    for name, (model, limit) in SCENARIOS.items():
+    for name, (model, limit, retries) in SCENARIOS.items():
         with langfuse.start_as_current_observation(name=f"arena.native errors {name}", input=source) as span:
             try:
-                output = extract(source, prompt, model, limit)
+                output = extract(source, prompt, model, limit, retries=retries)
                 wrong = wrong_fields(output, expected)
                 level, message = ("WARNING", f"wrong: {', '.join(wrong)}") if wrong else ("DEFAULT", None)
             except Exception as exc:
                 output, level, message = None, "ERROR", f"{type(exc).__name__}: {exc}"
             span.update(output=output, level=level, status_message=message)
             span.score_trace(name="correct", value=1 if level == "DEFAULT" else 0)
-            print(f"{name:13} {level:8} {message}")
+            print(f"{name:22} {level:8} {message}")
 
 
 # --- Conversations: one trace per message, grouped into a Langfuse session. ---
