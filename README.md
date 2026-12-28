@@ -55,8 +55,11 @@ Uses Langfuse's own prompt management, dataset and experiments, with no Pydantic
 .\.venv\Scripts\python arena_langfuse_native.py            # compare two prompt versions
 .\.venv\Scripts\python arena_langfuse_native.py --errors   # simulated failures
 .\.venv\Scripts\python arena_langfuse_native.py --chat     # customer conversations
+.\.venv\Scripts\python arena_langfuse_native.py --grade    # score past runs against a new rule
 ```
 `--chat` runs two three-message conversations. Each message is its own trace, and Langfuse groups them into a session under **Sessions**. In one of them the fake model is scripted to forget an earlier change, so the last message and the whole conversation are scored as wrong.
+
+`--grade` reads the last 30 days of runs back from Langfuse and adds a `ready_to_ship` score to each one: does the order have a quantity, price and delivery date? No model is called. Runs that failed have no order to grade, and runs that already have the score are skipped.
 
 In the prompt comparison, the fake model is scripted to miss two emails unless the prompt covers them, so the 50% vs 100% result shows how experiments work. It says nothing about real models.
 

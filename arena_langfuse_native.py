@@ -3,6 +3,7 @@
     python arena_langfuse_native.py            # compare two prompt versions on a dataset
     python arena_langfuse_native.py --errors   # simulated failures
     python arena_langfuse_native.py --chat     # customer conversations (sessions)
+    python arena_langfuse_native.py --grade    # score past runs against a new rule
 
 Free only: the "model" is a script, so there are no AI calls. It is written to
 fall for the two tricky emails unless the prompt covers them. That makes the
@@ -12,13 +13,14 @@ Needs LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY and LANGFUSE_BASE_URL in .env.
 """
 import argparse
 import json
-from datetime import date, datetime
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 
 load_dotenv()  # before the client is created, so it sees the keys
 
-from langfuse import Evaluation, get_client, propagate_attributes
+from langfuse import Evaluation, EvaluatorInputs, get_client, propagate_attributes
 from langfuse.api import NotFoundError
 
 langfuse = get_client()
@@ -243,16 +245,74 @@ def run_chats():
                               session_id=session_id, data_type="BOOLEAN")
 
 
+# --- Grading past runs: a new rule, applied to runs already stored in Langfuse. ---
+GRADE = "ready_to_ship"
+NEEDED = ("quantity", "unit_price", "delivery_date")
+
+
+def already_graded():
+    """Ids of runs that have this score. Langfuse would add a second one on a rerun."""
+    ids, cursor = set(), None
+    while True:
+        page = langfuse.api.scores.get_many(name=GRADE, fields="core,subject", limit=100, cursor=cursor)
+        ids |= {score.subject.id for score in page.data}
+        cursor = page.meta.cursor
+        if not cursor:
+            return ids
+
+
+def ready_to_ship(*, output, **_):
+    """The new rule: an order can only ship with a quantity, price and delivery date."""
+    missing = [name for name in NEEDED if output.get(name) is None]
+    return Evaluation(name=GRADE, value=0 if missing else 1, data_type="BOOLEAN",
+                      comment=f"missing: {', '.join(missing)}" if missing else "nothing missing")
+
+
+def grade_past_runs(days=30):
+    done, skipped = already_graded(), Counter()
+
+    def read_run(*, item):
+        return EvaluatorInputs(input=item.input, output=json.loads(item.output) if item.output else None,
+                               metadata=dict(id=item.id))
+
+    def grade(*, output, metadata, **_):
+        reason = ("already graded" if metadata["id"] in done
+                  else "no order, because the run failed" if output is None else None)
+        if reason:
+            skipped[reason] += 1
+            return []  # no score
+        return ready_to_ship(output=output)
+
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    result = langfuse.run_batched_evaluation(
+        mapper=read_run, evaluators=[grade], filter=json.dumps([
+            dict(type="string", column="name", operator="=", value="agent run"),
+            dict(type="datetime", column="startTime", operator=">=", value=since)]))
+
+    graded = [e for evaluations in result.item_evaluations.values() for e in evaluations]
+    print(f"Found {result.total_items_fetched} runs from the last {days} days")
+    print(f"  graded: {len(graded)}, of which {sum(e.value for e in graded)} are ready to ship")
+    for comment, count in Counter(e.comment for e in graded if not e.value).most_common():
+        print(f"    {count} {comment}")
+    for reason, count in skipped.items():
+        print(f"  skipped: {count} {reason}")
+    if not result.completed or result.total_items_failed or result.total_evaluations_failed:
+        print(f"  WARNING: some runs were not graded: {result.error_summary}")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--errors", action="store_true", help="run simulated failures")
     p.add_argument("--chat", action="store_true", help="run customer conversations")
+    p.add_argument("--grade", action="store_true", help="score past runs against a new rule")
     args = p.parse_args()
     try:
         if args.errors:
             run_errors()
         elif args.chat:
             run_chats()
+        elif args.grade:
+            grade_past_runs()
         else:
             run_experiments()
     finally:
