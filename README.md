@@ -63,6 +63,13 @@ Uses Langfuse's own prompt management, dataset and experiments, with no Pydantic
 
 Every order is checked against the same nine business rules as `arena_logfire.py`. In the trace, `rules.check` holds one step per rule, using Langfuse's guardrail type, and broken rules are marked as warnings. `--errors` runs the same 17 scenarios as the Logfire script, so you can open the same failure in both tools. The rule steps make each run larger, which uses more of the Langfuse plan's monthly units.
 
+Every run gets these scores in Langfuse:
+- `correct`: 1 if every field is right, otherwise 0.
+- `field_quantity`, `field_product` and so on: one per field, with the expected and actual values when it's wrong. Failed runs have no order, so they don't get these.
+- `mistake`: the kind of mistake, such as `wrong quantity`, `missed revision` or `broke a business rule`.
+
+Runs with a bad answer also get the right one attached, which Langfuse shows as **Corrected Output**.
+
 In the prompt comparison, the fake model is scripted to miss two emails unless the prompt covers them, so the 50% vs 100% result shows how experiments work. It says nothing about real models.
 
 ## Datadog native version (`arena_datadog_native.py`)

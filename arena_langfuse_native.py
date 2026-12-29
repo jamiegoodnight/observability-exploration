@@ -62,6 +62,12 @@ CASES = {
     ),
 }
 
+# Wrong values that would come from a specific mistake: (label, those values).
+TRAPS = {
+    "revision": ("missed revision", dict(quantity=20)),
+    "noise": ("used an old order", dict(product="cables", quantity=40)),
+}
+
 
 # --- What Pydantic did for us: checking the reply. Langfuse has no equivalent. ---
 FIELDS = {"customer": str, "company": str, "product": str,
@@ -114,6 +120,14 @@ def rule_results(order):
     ]
 
 
+class BrokenRules(ValueError):
+    pass
+
+
+class TokenLimit(RuntimeError):
+    pass
+
+
 def check_rules(order):
     """Each rule is its own step, using Langfuse's "guardrail" type."""
     with langfuse.start_as_current_observation(name="rules.check", as_type="guardrail", input=order) as check:
@@ -128,7 +142,7 @@ def check_rules(order):
         if failed:
             check.update(level="WARNING", status_message="; ".join(failed))
     if failed:
-        raise ValueError("Business rules failed: " + "; ".join(failed))
+        raise BrokenRules("Business rules failed: " + "; ".join(failed))
 
 
 # --- What Pydantic AI did for us: fake models and the agent run. ---
@@ -138,8 +152,7 @@ def scripted_model(messages):
     case = next(name for name, (text, _) in CASES.items() if text == source)
     answer = dict(CASES[case][1])
     if "explicit revisions" not in instructions:
-        answer.update({"revision": dict(quantity=20),
-                       "noise": dict(product="cables", quantity=40)}.get(case, {}))
+        answer.update(TRAPS.get(case, ("", {}))[1])
     return json.dumps(answer)
 
 
@@ -159,7 +172,7 @@ def extract(source, prompt, model=scripted_model, token_limit=2500, history=(), 
                 generation.update(output=reply, usage_details=usage)
             total += sum(usage.values())
             if total > token_limit:
-                raise RuntimeError(f"token limit of {token_limit} exceeded ({total} used)")
+                raise TokenLimit(f"token limit of {token_limit} exceeded ({total} used)")
             try:
                 order = validate(reply)
                 check_rules(order)
@@ -177,6 +190,48 @@ def extract(source, prompt, model=scripted_model, token_limit=2500, history=(), 
 def wrong_fields(got, want):
     norm = lambda v: v.strip().lower() if isinstance(v, str) else v
     return [k for k in want if norm(got[k]) != norm(want[k])]
+
+
+# --- Scores: overall, one per field, and a label for the kind of mistake. ---
+def name_mistake(got, want, trap=None):
+    """trap is a (label, wrong values) pair, as in TRAPS."""
+    wrong = wrong_fields(got, want)
+    if not wrong:
+        return "none"
+    label, values = trap or ("", {})
+    if all(name in values and got[name] == values[name] for name in wrong):
+        return label
+    return f"wrong {wrong[0]}" if len(wrong) == 1 else "several wrong fields"
+
+
+def name_failure(exc):
+    for kind, label in ((BrokenRules, "broke a business rule"), (ValueError, "invalid answer"),
+                        (TokenLimit, "over token limit")):
+        if isinstance(exc, kind):
+            return label
+    return "model call failed"
+
+
+def order_scores(got, want, trap=None):
+    wrong = wrong_fields(got, want)
+    return [
+        Evaluation(name="correct", value=0 if wrong else 1,
+                   comment=f"wrong: {', '.join(wrong)}" if wrong else "all fields match"),
+        Evaluation(name="mistake", value=name_mistake(got, want, trap), data_type="CATEGORICAL"),
+        *(Evaluation(name=f"field_{name}", value=0 if name in wrong else 1, data_type="BOOLEAN",
+                     comment=f"expected {want[name]!r}, got {got[name]!r}" if name in wrong else None)
+          for name in want),
+    ]
+
+
+def add_scores(span, scores):
+    for e in scores:
+        span.score_trace(name=e.name, value=e.value, data_type=e.data_type, comment=e.comment)
+
+
+def add_correction(trace_id, want):
+    """Langfuse shows this as the trace's "Corrected Output". It must be named "output"."""
+    langfuse.create_score(trace_id=trace_id, name="output", value=json.dumps(want), data_type="CORRECTION")
 
 
 # --- Langfuse's own features: prompts, dataset, experiments. ---
@@ -198,10 +253,8 @@ def get_dataset():
     return langfuse.get_dataset(DATASET)
 
 
-def correct(*, output, expected_output, **_):
-    wrong = wrong_fields(output, expected_output)
-    return Evaluation(name="correct", value=0 if wrong else 1,
-                      comment=f"wrong: {', '.join(wrong)}" if wrong else "all fields match")
+def score_item(*, output, expected_output, metadata, **_):
+    return order_scores(output, expected_output, TRAPS.get(metadata["case_id"]))
 
 
 def accuracy(*, item_results, **_):
@@ -217,12 +270,15 @@ def run_experiments():
         result = dataset.run_experiment(
             name=f"prompt-{label}", run_name=f"{label} {stamp}",
             task=lambda *, item, **_: extract(item.input, prompt),
-            evaluators=[correct], run_evaluators=[accuracy],
+            evaluators=[score_item], run_evaluators=[accuracy],
             metadata=dict(prompt_label=label, prompt_version=str(prompt.version)))
         print(f"\n{label} prompt (version {prompt.version})")
         for r in sorted(result.item_results, key=lambda r: r.item.id):
-            for e in r.evaluations:
-                print(f"  {r.item.metadata['case_id']:10} {e.name}={e.value}  {e.comment}")
+            scores = {e.name: e for e in r.evaluations}
+            print(f"  {r.item.metadata['case_id']:10} correct={scores['correct'].value}  "
+                  f"mistake: {scores['mistake'].value}")
+            if not scores["correct"].value:
+                add_correction(r.trace_id, r.item.expected_output)
         for e in result.run_evaluations:
             print(f"  {e.name}: {e.value:.0%}")
         print(f"  {result.experiment_url}")
@@ -275,13 +331,20 @@ def run_errors():
         with langfuse.start_as_current_observation(name=f"arena.native errors {name}", input=source) as span:
             try:
                 output = extract(source, prompt, model, limit, retries=retries)
-                wrong = wrong_fields(output, expected)
-                level, message = ("WARNING", f"wrong: {', '.join(wrong)}") if wrong else ("DEFAULT", None)
+                scores = order_scores(output, expected)
+                level, message = ("DEFAULT", None) if scores[0].value else ("WARNING", scores[0].comment)
             except Exception as exc:
                 output, level, message = None, "ERROR", f"{type(exc).__name__}: {exc}"
+                # No order came back, so there are no fields to score.
+                scores = [Evaluation(name="correct", value=0, comment=message),
+                          Evaluation(name="mistake", value=name_failure(exc), data_type="CATEGORICAL")]
             span.update(output=output, level=level, status_message=message)
-            span.score_trace(name="correct", value=1 if level == "DEFAULT" else 0)
-            print(f"{name:22} {level:8} {message}")
+            add_scores(span, scores)
+            mistake = scores[1].value
+            # Correct bad answers only. The last two mean the answer itself wasn't the problem.
+            if mistake not in ("none", "over token limit", "model call failed"):
+                add_correction(span.trace_id, expected)
+            print(f"{name:22} {level:8} {mistake:22} {message or ''}")
 
 
 # --- Conversations: one trace per message, grouped into a Langfuse session. ---
@@ -313,14 +376,17 @@ def run_chats():
                 reply = json.dumps(order)
                 with langfuse.start_as_current_observation(name=f"chat turn {turn}", input=message) as span:
                     output = extract(message, prompt, lambda *_: reply, history=history)
-                    wrong = wrong_fields(output, expected)
-                    comment = f"wrong: {', '.join(wrong)}" if wrong else "all fields match"
-                    span.update(output=output, level="WARNING" if wrong else "DEFAULT",
-                                status_message=comment if wrong else None)
-                    span.score_trace(name="correct", value=0 if wrong else 1, comment=comment)
-                all_correct = all_correct and not wrong
+                    # Going back to a value from the first message means a change was missed.
+                    scores = order_scores(output, expected, ("missed revision", FIRST))
+                    correct, mistake = scores[0], scores[1].value
+                    span.update(output=output, level="DEFAULT" if correct.value else "WARNING",
+                                status_message=None if correct.value else correct.comment)
+                    add_scores(span, scores)
+                    if not correct.value:
+                        add_correction(span.trace_id, expected)
+                all_correct = all_correct and bool(correct.value)
                 history += [dict(role="user", content=message), dict(role="assistant", content=reply)]
-                print(f"  turn {turn}: {comment}")
+                print(f"  turn {turn}: {correct.comment}, mistake: {mistake}")
         # A score on the whole conversation, not on any single message.
         langfuse.create_score(name="conversation_correct", value=1 if all_correct else 0,
                               session_id=session_id, data_type="BOOLEAN")
